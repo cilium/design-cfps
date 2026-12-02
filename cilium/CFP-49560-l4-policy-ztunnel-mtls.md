@@ -1,6 +1,6 @@
 # CFP-49560: L4 Network Policy for ztunnel mTLS Traffic
 
-**SIG: sig-policy**
+**SIG: sig-policy, sig-datapath**
 
 **Begin Design Discussion:** 2026-10-21
 
@@ -63,7 +63,11 @@ way. Users who turn on mTLS silently lose L4 policy for enrolled pods.
 
 * Enforce existing L4 ingress and egress policy on ztunnel-encrypted TCP
   traffic between enrolled pods
-* Show the application port, not 15008, in Hubble
+* Show the application port, not 15008, in Hubble. We can perform
+  observability by filtering on `.../mtls-enabled=true` in the from and to
+  label: `hubble observe --protocol tcp --from-label
+  k8s:io.cilium.k8s.namespace.labels.io.cilium/mtls-enabled=true --to-label
+  k8s:io.cilium.k8s.namespace.labels.io.cilium/mtls-enabled=true`
 * No change to the CiliumNetworkPolicy API
 * Keep traffic encrypted from pod to pod
 * Opt-in; no behavior change when disabled
@@ -208,6 +212,50 @@ The program reads the ipcache on each SYN: source IP lookup in
 `cilium_ipcache_v2`. Meshed: hand off to ztunnel. Otherwise: pass unchanged.
 This is independent of ztunnel's enroll event, which attaches the program and
 adds the iptables rule.
+
+## Proposal: ztunnel accepting HBONE on 15006 and decrypting
+
+Only ztunnel changes; no Cilium changes are required.
+
+1. **ztunnel (source):** preserve the destination port, as in the first
+   proposal.
+2. **ztunnel (destination):** the in-pod redirect already sends the encrypted
+   connection to 15006. If the source IP is a known HBONE workload, ztunnel
+   serves it as HBONE (mTLS and CONNECT) instead of plaintext. Prototype flag:
+   `ACCEPT_HBONE_ON_DEST_PORT=true`.
+
+Policy is enforced on the real port by the existing datapath.
+
+Control plane (existing): ztunnel learns which source IPs are HBONE workloads.
+
+```mermaid
+sequenceDiagram
+    participant K as Namespace io.cilium/mtls-enabled=true
+    participant C as cilium-agent
+    participant R as pod-b netns
+    participant ZB as pod-b ztunnel
+    K->>C: enrolled-namespace table
+    C->>R: iptables: redirect inbound TCP (except 15008) to 15006
+    C->>ZB: ZDS: pod-b netns, ztunnel opens its listeners there
+    C->>ZB: xDS: workloads in enrolled namespaces (IP, identity, protocol HBONE)
+    Note over ZB: workload store keyed by IP
+```
+
+Datapath, ingress on pod-b's node, for a connection to pod-b:8081:
+
+```mermaid
+flowchart TD
+    S["SYN to pod-b:8081"] --> P{"Destination node policy on 8081"}
+    P -- deny --> D["Drop"]
+    P -- allow --> R["pod-b iptables REDIRECT to 15006"]
+    R --> Q{"ztunnel 15006: source IP is a known<br/>HBONE workload, not pod-b itself?"}
+    Q -- "yes (new)" --> H["mTLS + CONNECT, then plaintext to app :8081"]
+    Q -- "no (as today)" --> T["Plaintext to app :8081"]
+```
+
+- **Pros:** no Cilium modifications, no in-pod bpf program.
+- **Cons:** touches existing ztunnel code, and changes the behavior of the
+  existing plaintext 15006 port.
 
 ## Impacts / Key Questions
 
