@@ -8,7 +8,7 @@
 
 **Authors:** Liam Connery <lconnery@google.com>
 
-**Status:** Draft
+**Status:** Implementable
 
 **Related Issue:** [cilium/cilium#50093](https://github.com/cilium/cilium/issues/50093)
 
