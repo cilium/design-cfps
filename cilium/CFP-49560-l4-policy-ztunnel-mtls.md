@@ -70,7 +70,7 @@ way. Users who turn on mTLS silently lose L4 policy for enrolled pods.
   k8s:io.cilium.k8s.namespace.labels.io.cilium/mtls-enabled=true`
 * No change to the CiliumNetworkPolicy API
 * Keep traffic encrypted from pod to pod
-* Opt-in; no behavior change when disabled
+* No new Cilium config flag: this replaces the 15008 behavior whenever ztunnel is enabled
 * Keep working across cilium-agent restarts without restarting pods
 
 ## Non-Goals
@@ -80,15 +80,15 @@ way. Users who turn on mTLS silently lose L4 policy for enrolled pods.
 * Waypoints, ClusterMesh and multi-network
 * Replacing ztunnel's in-pod iptables rules
 
-## Proposal
+## Proposal 1
 
 ### Overview
 
-Two opt-in changes:
+Two changes:
 
 1. **ztunnel:** open the encrypted (outer) connection to `<pod-ip>:<app-port>`
    instead of `<pod-ip>:15008`. Prototype flag: `PRESERVE_HBONE_DEST_PORT=true`.
-2. **Cilium:** `--enable-ztunnel-l4-policy` attaches a BPF program inside
+2. **Cilium:** when ztunnel is enabled, attach a BPF program inside
    each enrolled pod that hands the encrypted connection to ztunnel's 15008
    listener. It runs after policy and does not rewrite the packet.
 
@@ -181,8 +181,8 @@ sequenceDiagram
     AG->>POD: detach and unpin
 ```
 
-`--enable-ztunnel-l4-policy` requires `--enable-ztunnel`. Rollout order:
-enable the Cilium flag first, then ztunnel preserve-port. The reverse order
+The program is attached whenever `--enable-ztunnel` is on. Rollout order:
+upgrade Cilium first, then turn on ztunnel preserve-port. The reverse order
 breaks allowed enrolled traffic until both are on.
 
 #### Enrollment in ipcache
@@ -213,7 +213,7 @@ The program reads the ipcache on each SYN: source IP lookup in
 This is independent of ztunnel's enroll event, which attaches the program and
 adds the iptables rule.
 
-## Proposal: ztunnel accepting HBONE on 15006 and decrypting
+## Proposal 2: ztunnel accepting HBONE on 15006 and decrypting
 
 Only ztunnel changes; no Cilium changes are required.
 
@@ -288,6 +288,30 @@ could reject a mismatch as defense in depth.
 
 Only SYNs do map and socket lookups; other packets pass after a flag check.
 
+HBONE connection reuse changes with preserve-port, for both proposals.
+ztunnel pools HBONE connections by destination address including port, so
+today all streams from pod-a to pod-b share one connection to
+`<pod-b>:15008`. With preserve-port, each destination port gets its own
+connection. Streams to the same port still share one.
+
+Before (one HBONE connection to 15008):
+
+```mermaid
+flowchart LR
+    A["pod-a ztunnel"] -- "HBONE to pod-b:15008<br/>streams for :8080 and :8081" --> B["pod-b ztunnel"]
+```
+
+After (one HBONE connection per destination port):
+
+```mermaid
+flowchart LR
+    A["pod-a ztunnel"] -- "HBONE to pod-b:8080" --> B["pod-b ztunnel"]
+    A -- "HBONE to pod-b:8081" --> B
+```
+
+Workloads that reach many ports on the same pod open more TLS handshakes and
+connections.
+
 ### Impact: Failure behavior
 
 Expected behavior with both changes on unless stated. "Enrolled" means the
@@ -306,7 +330,7 @@ pod's namespace is labelled and ztunnel captures its traffic.
 | ztunnel down or restarting | Fails closed: inbound enrolled SYNs are dropped and outbound from enrolled pods is refused, same as today, until ztunnel is back. In-flight enrolled connections through that ztunnel are closed. Denied traffic stays denied |
 | Program attach fails at enroll | Enrollment fails and the pod is not handed to ztunnel; the agent logs the error and counts it in the `steering_failed` enrollment-failure metric. Its in-pod rules are already in place, so its traffic fails closed (inbound reset, outbound refused). Other pods in the namespace still enroll, though one may wait for a retry if the failing pod is handled first. Retried with backoff (up to 60s), so the pod enrolls once the cause is fixed |
 | **Kernel** (`INPOD_PORT_REUSE` is an env var on the ztunnel DaemonSet container, default `true`) | |
-| Below 5.7 | Agent should fail to start with the flag on (program cannot load). Not supported. |
+| Below 5.7 | Agent should fail to start with ztunnel enabled (program cannot load). Not supported. |
 | 5.7 to 6.5, ztunnel `INPOD_PORT_REUSE=true` (default) | Handoff fails closed: allowed enrolled connections to pods on that node are dropped. Denies and non-enrolled traffic are unaffected |
 | 5.7 to 6.5, ztunnel `INPOD_PORT_REUSE=false` | Works. Legacy tc is used even if tcx is enabled |
 | 6.6 and later | Works with either ztunnel `INPOD_PORT_REUSE` setting; tcx when enabled |
@@ -317,10 +341,10 @@ pod's namespace is labelled and ztunnel captures its traffic.
 | Enrolled pod to non-enrolled pod | ztunnel sends plaintext to the real port. Policy applies on the real port, same as today |
 | Namespace being enrolled | Until the pod is enrolled and its IP is marked meshed in every node's ipcache, some connections should fail and be retried. Today a similar window exists for not-yet-enrolled destinations |
 | Namespace unenrolled | Program, in-pod rules and listener removed; traffic is plaintext on the real port with policy enforced. No connections fail during the change and denies hold |
-| Cilium flag on, ztunnel preserve-port off | Same as today: the outer port is 15008, so deny rules on the app port are bypassed for encrypted traffic, and allow-lists that do not include 15008 drop it (fails closed). Turning preserve-port on takes effect when ztunnel restarts; no agent restart is needed |
-| ztunnel preserve-port on, Cilium flag off (or not yet on the destination node) | Denies enforced, but allowed enrolled connections to those pods fail: the encrypted SYN hits the plaintext redirect |
-| Mixed ztunnel versions during rollout | Connections from ztunnels without preserve-port use 15008, as in the flag-on, preserve-port-off row: denies on the app port are bypassed, and if port 15008 is not allowed, we drop. Connections from updated ztunnels are enforced on the real port, including to nodes whose ztunnel is not yet updated |
-| Rollback | Turn off ztunnel preserve-port first, then the Cilium flag. On start with the flag off, the agent removes the program (tcx links and legacy tc filters) and its iptables ACCEPT rule from enrolled pods |
+| Cilium upgraded, ztunnel preserve-port off | Same as today: the outer port is 15008, so deny rules on the app port are bypassed for encrypted traffic, and allow-lists that do not include 15008 drop it (fails closed). Turning preserve-port on takes effect when ztunnel restarts; no agent restart is needed |
+| ztunnel preserve-port on, Cilium not yet upgraded on the destination node | Denies enforced, but allowed enrolled connections to those pods fail: the encrypted SYN hits the plaintext redirect |
+| Mixed ztunnel versions during rollout | Connections from ztunnels without preserve-port use 15008, as in the preserve-port-off row: denies on the app port are bypassed, and if port 15008 is not allowed, we drop. Connections from updated ztunnels are enforced on the real port, including to nodes whose ztunnel is not yet updated |
+| Rollback | Turn off ztunnel preserve-port first, then downgrade Cilium or disable ztunnel. On start with ztunnel disabled, the agent removes the program (tcx links and legacy tc filters) and its iptables ACCEPT rule from enrolled pods |
 
 ### Alternatives considered
 
@@ -346,7 +370,7 @@ Options considered, each paired with ztunnel preserve-port:
 
 ## Future Milestones
 
-* Final flag names and kernel feature probe
+* Final ztunnel setting name and kernel feature probe
 * Unit, privileged BPF and connectivity tests in CI
 
 
