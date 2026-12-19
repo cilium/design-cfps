@@ -51,10 +51,8 @@ enabled. A `ipv4-egress-local-cidr` is
 
 ```yaml
 data:
-  enable-ipv4: "true"
+  enable-ipv4: "false"
   enable-ipv6: "true"
-  enable-ipv4-masquerade: "true"
-  enable-ipv6-masquerade: "false"
   ipv4-egress-local-cidr: "192.168.254.0/24"
 ```
 
@@ -86,6 +84,21 @@ This design provides the option to pick the CIDR it would be expected this is
 usually RFC1918 space. Using link local while it would work can conflict with
 other addresses as well change DNS resolution order. Notability with DNS64 it
 would result in preferencing the NAT64 gateway instead of native IPv4
+
+### Cilium internal addresses for IPv4
+
+Router IP: kept to enable configuration for IPv4 routes.
+
+Health IP: not allocated since node ips are not reachable.
+
+Ingress IP: not allocated since pod traffic would be only via IPv6
+
+### Interaction with other Cilium features
+
+With this Cilium not set up routes either through `autoDirectNodeRoutes=true` or
+`routingMode=tunnel`.
+
+Not supported with `cni.chainingMode` since the other CNI would managed IPAM.
 
 ## Alternatives
 
